@@ -109,8 +109,8 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
     .filter((l) => l.trim() && !l.trim().startsWith('#')).length;
 
   useEffect(() => {
-    if (autoScroll) {
-      logEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    if (autoScroll && termRef.current) {
+      termRef.current.scrollTop = termRef.current.scrollHeight;
     }
   }, [serial.logs, serial.liveLine, autoScroll]);
 
@@ -122,9 +122,9 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
 
   useEffect(() => {
     if (isConnected && termMode === 'direct') {
-      termRef.current?.focus();
+      termRef.current?.focus({ preventScroll: true });
     } else if (isConnected && termMode === 'line') {
-      inputRef.current?.focus();
+      inputRef.current?.focus({ preventScroll: true });
     }
   }, [isConnected, termMode]);
 
@@ -799,7 +799,7 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
           onClick={() => {
             if (isConnected && termMode === 'direct') {
               const selected = window.getSelection()?.toString();
-              if (!selected) termRef.current?.focus();
+              if (!selected) termRef.current?.focus({ preventScroll: true });
             }
           }}
           className={`flex-1 overflow-y-auto p-4 font-mono text-[13px] leading-[1.45] space-y-0.5 focus:outline-none ${
