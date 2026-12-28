@@ -129,6 +129,8 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
 
   // Resolvers woken up when router emits CLI prompt or when user clicks Y/N
   const promptReadyResolverRef = useRef<(() => void) | null>(null);
+  const promptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const promptTimeoutMsRef = useRef<number>(6000);
   const userConfirmResolverRef = useRef<((answer: string) => void) | null>(null);
 
   simHostnameRef.current = hostname || (vendor === 'huawei' ? 'Huawei' : 'FortiGate');
@@ -174,18 +176,41 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     }
   }, []);
 
+  const clearPromptTimer = useCallback(() => {
+    if (promptTimerRef.current !== null) {
+      clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = null;
+    }
+  }, []);
+
   const signalPromptReady = useCallback(() => {
+    clearPromptTimer();
     if (promptReadyResolverRef.current) {
       const resolve = promptReadyResolverRef.current;
       promptReadyResolverRef.current = null;
       resolve();
     }
-  }, []);
+  }, [clearPromptTimer]);
+
+  const armPromptTimer = useCallback((ms?: number) => {
+    clearPromptTimer();
+    const duration = ms ?? promptTimeoutMsRef.current;
+    if (!promptReadyResolverRef.current) return;
+    promptTimerRef.current = setTimeout(() => {
+      promptTimerRef.current = null;
+      if (promptReadyResolverRef.current) {
+        const resolve = promptReadyResolverRef.current;
+        promptReadyResolverRef.current = null;
+        resolve();
+      }
+    }, duration);
+  }, [clearPromptTimer]);
 
   const waitForConfirmChoice = useCallback(
     (promptText: string): Promise<string> => {
       return new Promise((resolve) => {
         userConfirmResolverRef.current = resolve;
+        clearPromptTimer();
         setProgress((p) => ({
           ...p,
           state: 'awaiting_confirm',
@@ -194,7 +219,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         appendLog('warn', `Action requise : le routeur attend une validation → "${promptText}"`);
       });
     },
-    [appendLog]
+    [appendLog, clearPromptTimer]
   );
 
   // Inspects the raw trailing line buffer (WITHOUT requiring \n) to catch [Y/N]:, ---- More ----, filename:, and CLI prompts
@@ -247,13 +272,18 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         appendLog('ok', 'Invite de fichier / Entrée détectée → envoi automatique [Entrée].');
         if (modeRef.current === 'simulation') {
           await sleep(80);
+          if (modeRef.current !== 'simulation' || (pushActiveRef.current && pushCancelRef.current)) return;
           if (simAwaitStepRef.current === 'save_file') {
             simAwaitStepRef.current = 'none';
             appendLog('rx', 'Now saving the current configuration to the slot 0...');
             appendLog('rx', 'Save the configuration successfully.');
+            lastHandledPromptRef.current = '';
+            armPromptTimer();
             await processIncomingText(getSimPrompt());
           }
         } else {
+          lastHandledPromptRef.current = '';
+          armPromptTimer();
           await writeRawBytes('\r\n');
         }
         return;
@@ -286,33 +316,41 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         }
 
         if (reply !== null) {
-          if (modeRef.current === 'simulation') {
-            await sleep(90);
-            if (simAwaitStepRef.current === 'save_yn') {
-              if (reply.toLowerCase() === 'y') {
-                simAwaitStepRef.current = 'save_file';
-                lastHandledPromptRef.current = '';
-                await processIncomingText('Please input the file name ( *.cfg, *.zip ) [vrpcfg.zip]: ');
-              } else {
-                simAwaitStepRef.current = 'none';
-                appendLog('rx', 'Info: Save canceled.');
-                await processIncomingText(getSimPrompt());
-              }
-            } else if (simAwaitStepRef.current === 'warn_yn') {
-              simAwaitStepRef.current = 'none';
-              if (reply.toLowerCase() === 'y') {
-                appendLog('rx', 'Info: The configuration was accepted.');
-              } else {
-                appendLog('rx', 'Info: Operation canceled by user.');
-              }
-              await processIncomingText(getSimPrompt());
-            }
-          } else {
-            appendLog('tx', reply || '↵ (Enter)');
-            await writeRawBytes(`${reply}\r\n`);
-          }
-          // Reset dedupe once answered so subsequent [Y/N] prompts work
+          // Reset dedupe BEFORE dispatching next simulated/real output so subsequent [Y/N] work
           lastHandledPromptRef.current = '';
+          const cleanReply = reply.trim();
+          // Re-arm the prompt timeout now that the human (or auto-Y) has responded
+          armPromptTimer();
+
+          if (modeRef.current === 'simulation') {
+            appendLog('tx', cleanReply || '↵ (Enter)');
+            setTimeout(() => {
+              if (modeRef.current !== 'simulation' || (pushActiveRef.current && pushCancelRef.current)) return;
+              if (simAwaitStepRef.current === 'save_yn') {
+                if (cleanReply.toLowerCase() === 'y') {
+                  simAwaitStepRef.current = 'save_file';
+                  void processIncomingText('Please input the file name ( *.cfg, *.zip ) [vrpcfg.zip]: ');
+                } else {
+                  simAwaitStepRef.current = 'none';
+                  appendLog('rx', 'Info: Save canceled.');
+                  void processIncomingText(getSimPrompt());
+                }
+              } else if (simAwaitStepRef.current === 'warn_yn') {
+                simAwaitStepRef.current = 'none';
+                if (cleanReply.toLowerCase() === 'y') {
+                  appendLog('rx', 'Info: Accepted.');
+                } else {
+                  appendLog('rx', 'Info: Operation canceled by user.');
+                }
+                void processIncomingText(getSimPrompt());
+              } else {
+                void processIncomingText(getSimPrompt());
+              }
+            }, 60);
+          } else {
+            appendLog('tx', cleanReply || '↵ (Enter)');
+            await writeRawBytes(`${cleanReply}\r\n`);
+          }
         }
         return;
       }
@@ -330,7 +368,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         signalPromptReady();
       }
     },
-    [appendLog, getSimPrompt, signalPromptReady, waitForConfirmChoice, writeRawBytes]
+    [appendLog, armPromptTimer, getSimPrompt, signalPromptReady, waitForConfirmChoice, writeRawBytes]
   );
 
   const disconnect = useCallback(async () => {
@@ -390,8 +428,9 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     return () => {
       keepReadingRef.current = false;
       pushCancelRef.current = true;
+      clearPromptTimer();
     };
-  }, []);
+  }, [clearPromptTimer]);
 
   const startReadLoop = useCallback(
     async (port: SerialPortLike) => {
@@ -650,12 +689,30 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         return false;
       }
 
+      // If the push loop is currently waiting for a [Y/N] decision, route manual input directly to it!
+      if (pushActiveRef.current && userConfirmResolverRef.current) {
+        const resolve = userConfirmResolverRef.current;
+        userConfirmResolverRef.current = null;
+        pushPausedRef.current = false;
+        setProgress((p) => ({
+          ...p,
+          state: 'running',
+          pendingPrompt: null,
+        }));
+        resolve(line);
+        return true;
+      }
+
       if (settingsRef.current.echoTx) {
         appendLog('tx', line || '↵ (Enter)');
       }
 
       if (modeRef.current === 'simulation') {
-        await simulateCommandResponse(line);
+        // Trigger asynchronously so simulation behaves identically to real Web Serial hardware
+        setTimeout(() => {
+          if (modeRef.current !== 'simulation') return;
+          void simulateCommandResponse(line);
+        }, 12);
         return true;
       }
 
@@ -682,6 +739,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         const resolve = userConfirmResolverRef.current;
         userConfirmResolverRef.current = null;
         if (pushActiveRef.current) {
+          pushPausedRef.current = false;
           resolve(answer);
           return;
         }
@@ -712,24 +770,31 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
 
   const waitForPromptReady = useCallback(
     (timeoutMs: number): Promise<boolean> => {
+      promptTimeoutMsRef.current = timeoutMs;
       return new Promise((resolve) => {
         let done = false;
-        const timer = setTimeout(() => {
+        let timedOut = false;
+
+        clearPromptTimer();
+        promptTimerRef.current = setTimeout(() => {
           if (done) return;
+          timedOut = true;
           done = true;
+          promptTimerRef.current = null;
           promptReadyResolverRef.current = null;
           resolve(false);
         }, timeoutMs);
 
         promptReadyResolverRef.current = () => {
-          if (done) return;
+          if (done || timedOut) return;
           done = true;
-          clearTimeout(timer);
+          clearPromptTimer();
+          promptReadyResolverRef.current = null;
           resolve(true);
         };
       });
     },
-    []
+    [clearPromptTimer]
   );
 
   const pushConfigScript = useCallback(
@@ -880,6 +945,11 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
   );
 
   const pausePush = useCallback(() => {
+    if (pushActiveRef.current && userConfirmResolverRef.current) {
+      appendLog('sys', 'Push déjà en attente de ta réponse [Y/N] pour reprendre.');
+      return;
+    }
+    if (pushPausedRef.current) return;
     pushPausedRef.current = true;
     setProgress((p) => (p.state === 'running' ? { ...p, state: 'paused' } : p));
     appendLog('warn', 'Push mis en pause.');

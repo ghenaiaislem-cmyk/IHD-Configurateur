@@ -496,8 +496,14 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
                   ) : (
                     <button
                       type="button"
+                      disabled={serial.progress.state === 'awaiting_confirm'}
                       onClick={serial.pausePush}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-500 rounded-lg"
+                      title={
+                        serial.progress.state === 'awaiting_confirm'
+                          ? 'Réponds d’abord à la demande [Y/N] ci-contre'
+                          : 'Mettre le push en pause'
+                      }
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-500 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg"
                     >
                       <Pause className="w-3.5 h-3.5" />
                       Pause
@@ -709,9 +715,11 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
             onKeyDown={handleKeyDown}
             disabled={!isConnected}
             placeholder={
-              isConnected
-                ? 'Saisir une commande CLI manuelle (Entrée pour envoyer, ↑/↓ historique)...'
-                : 'Connecte le câble console ou active la simulation...'
+              !isConnected
+                ? 'Connecte le câble console ou active la simulation...'
+                : serial.progress.state === 'awaiting_confirm'
+                ? 'Tape y ou n (ou clique sur Oui / Non ci-dessus) pour reprendre le push...'
+                : 'Saisir une commande CLI manuelle (Entrée pour envoyer, ↑/↓ historique)...'
             }
             className="flex-1 bg-transparent font-mono text-xs text-slate-100 placeholder-slate-500 focus:outline-none disabled:cursor-not-allowed"
           />
