@@ -56,6 +56,14 @@ const MORE_PAGER_REGEX = /(-+\s*more\s*-+)/i;
 const HUAWEI_PROMPT_REGEX = /(?:<[^<>\r\n]{1,48}>|\[[^\[\]\r\n]{1,48}\])\s*$/;
 const FORTINET_PROMPT_REGEX = /[^\r\n]{1,48}\s[#$]\s*$/;
 
+// Interactive password prompt (for auto-masking input & logs, never echoed in clear!)
+export const PASSWORD_PROMPT_REGEX =
+  /(?:^|\s)(?:new\s+|old\s+|confirm\s+|current\s+|login\s+)?(?:password|passphrase|secret|mot de passe)\s*[:>]\s*$/i;
+
+// Strip VT100/ANSI escape sequences (CSI, OSC, simple ESC) while keeping incomplete tails across chunks
+const ANSI_COMPLETE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const ANSI_INCOMPLETE_RE = /\x1b(?:\[[0-9;?]*[ -/]*|\][^\x07\x1b]*)?$/;
+
 function nowTime(): string {
   const d = new Date();
   return d.toLocaleTimeString('fr-FR', {
@@ -102,14 +110,18 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     pendingPrompt: null,
   });
 
+  const [liveLine, setLiveLine] = useState<string>('');
+
   const logSeqRef = useRef(0);
   const portRef = useRef<SerialPortLike | null>(null);
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const writerRef = useRef<WritableStreamDefaultWriter<Uint8Array> | null>(null);
   const keepReadingRef = useRef(false);
 
-  // Full line + raw partial line buffer (essential to catch [Y/N]: without \n)
+  // Full line + raw partial line buffer (rendered LIVE like PuTTY / MobaXterm!)
   const rxBufferRef = useRef('');
+  const ansiTailRef = useRef('');
+  const pendingCrRef = useRef(false);
   const lastHandledPromptRef = useRef('');
 
   // Simulation state machine
@@ -118,6 +130,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
   const simVendorRef = useRef(vendor);
   const simInConfigBlockRef = useRef(false);
   const simAwaitStepRef = useRef<'none' | 'save_yn' | 'save_file' | 'warn_yn'>('none');
+  const simInputLineRef = useRef('');
 
   // Push queue synchronization refs
   const pushCancelRef = useRef(false);
@@ -222,53 +235,99 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     [appendLog, clearPromptTimer]
   );
 
-  // Inspects the raw trailing line buffer (WITHOUT requiring \n) to catch [Y/N]:, ---- More ----, filename:, and CLI prompts
+  const commitLine = useCallback(
+    (rawLine: string) => {
+      const clean = rawLine.trimEnd();
+      if (clean.length === 0) return;
+      appendLog('rx', clean);
+      for (const pat of CLI_ERROR_PATTERNS) {
+        if (pat.test(clean)) {
+          errorDetectedRef.current = clean;
+          break;
+        }
+      }
+    },
+    [appendLog]
+  );
+
+  // Processes raw serial chunks with VT100/ANSI stripping, CR/LF/BS handling, and LIVE partial line rendering
   const processIncomingText = useCallback(
     async (chunk: string) => {
-      rxBufferRef.current += chunk;
+      // Combine with any incomplete escape sequence from the previous USB-serial packet
+      let raw = ansiTailRef.current + chunk;
+      ansiTailRef.current = '';
+      const incMatch = raw.match(ANSI_INCOMPLETE_RE);
+      if (incMatch && incMatch.index !== undefined) {
+        ansiTailRef.current = incMatch[0];
+        raw = raw.slice(0, incMatch.index);
+      }
+      const cleaned = raw.replace(ANSI_COMPLETE_RE, '');
 
-      // Flush all complete lines ending in \r or \n
-      const parts = rxBufferRef.current.split(/\r\n|\r|\n/);
-      rxBufferRef.current = parts.pop() ?? '';
+      for (let i = 0; i < cleaned.length; i += 1) {
+        const ch = cleaned[i];
+        const code = ch.charCodeAt(0);
 
-      for (const line of parts) {
-        const clean = line.trimEnd();
-        if (clean.length > 0) {
-          appendLog('rx', clean);
-          for (const pat of CLI_ERROR_PATTERNS) {
-            if (pat.test(clean)) {
-              errorDetectedRef.current = clean;
-              break;
-            }
+        if (pendingCrRef.current) {
+          if (ch === '\n') {
+            commitLine(rxBufferRef.current);
+            rxBufferRef.current = '';
+            pendingCrRef.current = false;
+            continue;
           }
-          // Check full lines too for rare Huawei prompts that include trailing newline
-          if (settingsRef.current.autoHandleMoreAndEnter && MORE_PAGER_REGEX.test(clean)) {
-            appendLog('sys', 'Pagination détectée (---- More ----) → envoi Espace.');
-            await writeRawBytes(' ');
+          if (ch === '\r') {
+            continue;
           }
+          // Standalone \r followed by new text: overwrite line (e.g. clearing ---- More ----)
+          rxBufferRef.current = '';
+          pendingCrRef.current = false;
+        }
+
+        if (ch === '\r') {
+          pendingCrRef.current = true;
+        } else if (ch === '\n') {
+          commitLine(rxBufferRef.current);
+          rxBufferRef.current = '';
+        } else if (ch === '\x08' || ch === '\x7f') {
+          rxBufferRef.current = rxBufferRef.current.slice(0, -1);
+        } else if (code === 0x07) {
+          // BEL: ignore
+        } else if (ch === '\t' || code >= 0x20) {
+          rxBufferRef.current += ch;
         }
       }
 
-      // Inspect unfinished trailing line (where prompts live!)
-      const tail = rxBufferRef.current;
-      const trimmedTail = tail.trim();
+      // Immediately update liveLine so Username:, Password:, Confirm password:, <Host>, and key echoes appear instantly!
+      setLiveLine(rxBufferRef.current);
+
+      const trimmedTail = rxBufferRef.current.trim();
       if (!trimmedTail) return;
 
       // 1. Pager ---- More ----
       if (settingsRef.current.autoHandleMoreAndEnter && MORE_PAGER_REGEX.test(trimmedTail)) {
-        appendLog('rx', trimmedTail);
-        rxBufferRef.current = '';
-        appendLog('sys', 'Pagination détectée → envoi automatique Espace.');
-        await writeRawBytes(' ');
+        if (lastHandledPromptRef.current !== trimmedTail) {
+          lastHandledPromptRef.current = trimmedTail;
+          if (pushActiveRef.current) {
+            appendLog('rx', trimmedTail);
+            rxBufferRef.current = '';
+            setLiveLine('');
+            appendLog('sys', 'Pagination détectée → envoi automatique Espace.');
+          }
+          await writeRawBytes(' ');
+        }
         return;
       }
 
       // 2. Filename / Press Enter prompt
-      if (settingsRef.current.autoHandleMoreAndEnter && FILENAME_ENTER_REGEX.test(trimmedTail)) {
+      if (
+        pushActiveRef.current &&
+        settingsRef.current.autoHandleMoreAndEnter &&
+        FILENAME_ENTER_REGEX.test(trimmedTail)
+      ) {
         if (lastHandledPromptRef.current === trimmedTail) return;
         lastHandledPromptRef.current = trimmedTail;
         appendLog('rx', trimmedTail);
         rxBufferRef.current = '';
+        setLiveLine('');
         appendLog('ok', 'Invite de fichier / Entrée détectée → envoi automatique [Entrée].');
         if (modeRef.current === 'simulation') {
           await sleep(80);
@@ -284,74 +343,75 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         } else {
           lastHandledPromptRef.current = '';
           armPromptTimer();
-          await writeRawBytes('\r\n');
+          await writeRawBytes('\r');
         }
         return;
       }
 
-      // 3. Interactive [Y/N] confirmation prompt (THE critical fix for Huawei!)
+      // 3. Interactive [Y/N] confirmation prompt (Huawei VRP & FortiOS)
       if (CONFIRM_YN_REGEX.test(trimmedTail)) {
-        if (lastHandledPromptRef.current === trimmedTail) return;
-        lastHandledPromptRef.current = trimmedTail;
-        appendLog('rx', trimmedTail);
-        rxBufferRef.current = '';
+        if (pushActiveRef.current) {
+          if (lastHandledPromptRef.current === trimmedTail) return;
+          lastHandledPromptRef.current = trimmedTail;
+          appendLog('rx', trimmedTail);
+          rxBufferRef.current = '';
+          setLiveLine('');
 
-        let reply: string | null = null;
-        if (settingsRef.current.confirmMode === 'auto_y') {
-          reply = 'y';
-          appendLog('ok', `Auto-confirmation [Y/N] → envoi automatique de "y".`);
-        } else if (settingsRef.current.confirmMode === 'auto_n') {
-          reply = 'n';
-          appendLog('warn', `Auto-confirmation [Y/N] → envoi automatique de "n".`);
-        } else if (pushActiveRef.current) {
-          // Pause push and ask user right in the UI!
-          reply = await waitForConfirmChoice(trimmedTail);
-        } else {
-          // Manual terminal session: show banner without blocking
-          setProgress((p) => ({ ...p, state: 'awaiting_confirm', pendingPrompt: trimmedTail }));
-          userConfirmResolverRef.current = (ans: string) => {
-            void ans;
-          };
+          let reply: string | null = null;
+          if (settingsRef.current.confirmMode === 'auto_y') {
+            reply = 'y';
+            appendLog('ok', `Auto-confirmation [Y/N] → envoi automatique de "y".`);
+          } else if (settingsRef.current.confirmMode === 'auto_n') {
+            reply = 'n';
+            appendLog('warn', `Auto-confirmation [Y/N] → envoi automatique de "n".`);
+          } else {
+            reply = await waitForConfirmChoice(trimmedTail);
+          }
+
+          if (reply !== null) {
+            lastHandledPromptRef.current = '';
+            const cleanReply = reply.trim();
+            armPromptTimer();
+
+            if (modeRef.current === 'simulation') {
+              appendLog('tx', cleanReply || '↵ (Enter)');
+              setTimeout(() => {
+                if (modeRef.current !== 'simulation' || (pushActiveRef.current && pushCancelRef.current)) return;
+                if (simAwaitStepRef.current === 'save_yn') {
+                  if (cleanReply.toLowerCase() === 'y') {
+                    simAwaitStepRef.current = 'save_file';
+                    void processIncomingText('Please input the file name ( *.cfg, *.zip ) [vrpcfg.zip]: ');
+                  } else {
+                    simAwaitStepRef.current = 'none';
+                    appendLog('rx', 'Info: Save canceled.');
+                    void processIncomingText(getSimPrompt());
+                  }
+                } else if (simAwaitStepRef.current === 'warn_yn') {
+                  simAwaitStepRef.current = 'none';
+                  if (cleanReply.toLowerCase() === 'y') {
+                    appendLog('rx', 'Info: Accepted.');
+                  } else {
+                    appendLog('rx', 'Info: Operation canceled by user.');
+                  }
+                  void processIncomingText(getSimPrompt());
+                } else {
+                  void processIncomingText(getSimPrompt());
+                }
+              }, 60);
+            } else {
+              appendLog('tx', cleanReply || '↵ (Enter)');
+              await writeRawBytes(`${cleanReply}\r`);
+            }
+          }
           return;
         }
 
-        if (reply !== null) {
-          // Reset dedupe BEFORE dispatching next simulated/real output so subsequent [Y/N] work
-          lastHandledPromptRef.current = '';
-          const cleanReply = reply.trim();
-          // Re-arm the prompt timeout now that the human (or auto-Y) has responded
-          armPromptTimer();
-
-          if (modeRef.current === 'simulation') {
-            appendLog('tx', cleanReply || '↵ (Enter)');
-            setTimeout(() => {
-              if (modeRef.current !== 'simulation' || (pushActiveRef.current && pushCancelRef.current)) return;
-              if (simAwaitStepRef.current === 'save_yn') {
-                if (cleanReply.toLowerCase() === 'y') {
-                  simAwaitStepRef.current = 'save_file';
-                  void processIncomingText('Please input the file name ( *.cfg, *.zip ) [vrpcfg.zip]: ');
-                } else {
-                  simAwaitStepRef.current = 'none';
-                  appendLog('rx', 'Info: Save canceled.');
-                  void processIncomingText(getSimPrompt());
-                }
-              } else if (simAwaitStepRef.current === 'warn_yn') {
-                simAwaitStepRef.current = 'none';
-                if (cleanReply.toLowerCase() === 'y') {
-                  appendLog('rx', 'Info: Accepted.');
-                } else {
-                  appendLog('rx', 'Info: Operation canceled by user.');
-                }
-                void processIncomingText(getSimPrompt());
-              } else {
-                void processIncomingText(getSimPrompt());
-              }
-            }, 60);
-          } else {
-            appendLog('tx', cleanReply || '↵ (Enter)');
-            await writeRawBytes(`${cleanReply}\r\n`);
-          }
-        }
+        // Manual interactive session: keep [Y/N]: visible LIVE on liveLine AND show quick-action banner
+        setProgress((p) =>
+          p.state === 'awaiting_confirm' && p.pendingPrompt === trimmedTail
+            ? p
+            : { ...p, state: 'awaiting_confirm', pendingPrompt: trimmedTail }
+        );
         return;
       }
 
@@ -362,13 +422,22 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
           : FORTINET_PROMPT_REGEX.test(trimmedTail);
 
       if (isPrompt) {
-        appendLog('rx', trimmedTail);
-        rxBufferRef.current = '';
         lastHandledPromptRef.current = '';
-        signalPromptReady();
+        if (pushActiveRef.current) {
+          appendLog('rx', trimmedTail);
+          rxBufferRef.current = '';
+          setLiveLine('');
+          signalPromptReady();
+        } else {
+          // Interactive PuTTY/MobaXterm mode: keep <Host> / [Host] right on liveLine!
+          setProgress((p) =>
+            p.state === 'awaiting_confirm' ? { ...p, state: 'idle', pendingPrompt: null } : p
+          );
+          signalPromptReady();
+        }
       }
     },
-    [appendLog, armPromptTimer, getSimPrompt, signalPromptReady, waitForConfirmChoice, writeRawBytes]
+    [appendLog, armPromptTimer, commitLine, getSimPrompt, signalPromptReady, waitForConfirmChoice, writeRawBytes]
   );
 
   const disconnect = useCallback(async () => {
@@ -377,6 +446,10 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     pushActiveRef.current = false;
     keepReadingRef.current = false;
     rxBufferRef.current = '';
+    ansiTailRef.current = '';
+    pendingCrRef.current = false;
+    simInputLineRef.current = '';
+    setLiveLine('');
     lastHandledPromptRef.current = '';
 
     if (userConfirmResolverRef.current) {
@@ -498,6 +571,9 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
       setPortLabel(label);
       setMode('serial');
       rxBufferRef.current = '';
+      ansiTailRef.current = '';
+      pendingCrRef.current = false;
+      setLiveLine('');
       lastHandledPromptRef.current = '';
       appendLog('ok', `Connecté au câble console : ${label}`);
       appendLog(
@@ -529,7 +605,11 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     simPromptRef.current = 'user';
     simInConfigBlockRef.current = false;
     simAwaitStepRef.current = 'none';
+    simInputLineRef.current = '';
     rxBufferRef.current = '';
+    ansiTailRef.current = '';
+    pendingCrRef.current = false;
+    setLiveLine('');
     lastHandledPromptRef.current = '';
     setMode('simulation');
     setPortLabel(`Simulateur ${vendor === 'huawei' ? 'Huawei VRP' : 'FortiOS'} (${settings.baudRate} bps)`);
@@ -703,11 +783,29 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         return true;
       }
 
+      const currentLive = rxBufferRef.current;
+      const isPwd = PASSWORD_PROMPT_REGEX.test(currentLive.trim());
+
+      // Commit the live prompt cleanly before sending so transcripts match PuTTY/MobaXterm
+      if (!pushActiveRef.current && currentLive.trim().length > 0) {
+        appendLog('rx', currentLive);
+        rxBufferRef.current = '';
+        setLiveLine('');
+        if (progress.state === 'awaiting_confirm') {
+          setProgress((p) => ({ ...p, state: 'idle', pendingPrompt: null }));
+        }
+      }
+
       if (settingsRef.current.echoTx) {
-        appendLog('tx', line || '↵ (Enter)');
+        if (isPwd) {
+          appendLog('tx', line.length > 0 ? '••••••••' : '↵ (Enter)');
+        } else {
+          appendLog('tx', line || '↵ (Enter)');
+        }
       }
 
       if (modeRef.current === 'simulation') {
+        simInputLineRef.current = '';
         // Trigger asynchronously so simulation behaves identically to real Web Serial hardware
         setTimeout(() => {
           if (modeRef.current !== 'simulation') return;
@@ -721,11 +819,98 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         return false;
       }
 
-      const payload = appendNewline ? `${line}\r\n` : line;
+      // Single CR (\r) matches PuTTY/MobaXterm and prevents double-Enter on Huawei Password/Username prompts
+      const payload = appendNewline ? `${line}\r` : line;
       await writeRawBytes(payload);
       return true;
     },
-    [appendLog, simulateCommandResponse, writeRawBytes]
+    [appendLog, progress.state, simulateCommandResponse, writeRawBytes]
+  );
+
+  // Direct PuTTY/MobaXterm key-by-key input (no TX › spam, router echoes live onto liveLine and hides passwords)
+  const sendRawInput = useCallback(
+    async (data: string) => {
+      if (modeRef.current === 'disconnected') return;
+
+      // If pushing and waiting for [Y/N], intercept y/n/Enter cleanly
+      if (pushActiveRef.current && userConfirmResolverRef.current) {
+        if (data === '\r' || data === '\n') {
+          const resolve = userConfirmResolverRef.current;
+          userConfirmResolverRef.current = null;
+          pushPausedRef.current = false;
+          setProgress((p) => ({ ...p, state: 'running', pendingPrompt: null }));
+          resolve('');
+        } else if (/^[ynYN]$/.test(data)) {
+          const resolve = userConfirmResolverRef.current;
+          userConfirmResolverRef.current = null;
+          pushPausedRef.current = false;
+          setProgress((p) => ({ ...p, state: 'running', pendingPrompt: null }));
+          resolve(data.toLowerCase());
+        }
+        return;
+      }
+
+      if (modeRef.current === 'simulation') {
+        const isPwd = PASSWORD_PROMPT_REGEX.test(rxBufferRef.current.trim());
+        for (let i = 0; i < data.length; i += 1) {
+          const ch = data[i];
+          if (ch === '\x03') {
+            appendLog('rx', `${rxBufferRef.current}^C`);
+            rxBufferRef.current = '';
+            simInputLineRef.current = '';
+            setLiveLine('');
+            await processIncomingText(getSimPrompt());
+          } else if (ch === '\x1a') {
+            appendLog('rx', `${rxBufferRef.current}^Z`);
+            rxBufferRef.current = '';
+            simInputLineRef.current = '';
+            setLiveLine('');
+            if (simVendorRef.current === 'huawei') {
+              simPromptRef.current = 'user';
+              simAwaitStepRef.current = 'none';
+            }
+            await processIncomingText(getSimPrompt());
+          } else if (ch === '\r' || ch === '\n') {
+            const typed = simInputLineRef.current;
+            simInputLineRef.current = '';
+            appendLog('rx', rxBufferRef.current);
+            rxBufferRef.current = '';
+            setLiveLine('');
+            setProgress((p) =>
+              p.state === 'awaiting_confirm' ? { ...p, state: 'idle', pendingPrompt: null } : p
+            );
+            setTimeout(() => {
+              if (modeRef.current !== 'simulation') return;
+              void simulateCommandResponse(typed);
+            }, 12);
+          } else if (ch === '\x08' || ch === '\x7f') {
+            if (simInputLineRef.current.length > 0) {
+              simInputLineRef.current = simInputLineRef.current.slice(0, -1);
+              if (!isPwd) {
+                rxBufferRef.current = rxBufferRef.current.slice(0, -1);
+                setLiveLine(rxBufferRef.current);
+              }
+            }
+          } else if (ch.charCodeAt(0) >= 0x20) {
+            simInputLineRef.current += ch;
+            if (!isPwd) {
+              rxBufferRef.current += ch;
+              setLiveLine(rxBufferRef.current);
+            }
+          }
+        }
+        return;
+      }
+
+      if (!writerRef.current) return;
+      if (data === '\r' || data === '\n') {
+        setProgress((p) =>
+          p.state === 'awaiting_confirm' ? { ...p, state: 'idle', pendingPrompt: null } : p
+        );
+      }
+      await writeRawBytes(data);
+    },
+    [appendLog, getSimPrompt, processIncomingText, simulateCommandResponse, writeRawBytes]
   );
 
   const respondToPrompt = useCallback(
@@ -753,8 +938,11 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
   const sendControlByte = useCallback(
     async (byte: number, label: string) => {
       if (modeRef.current === 'disconnected') return;
-      appendLog('tx', label);
       if (modeRef.current === 'simulation') {
+        appendLog('rx', `${rxBufferRef.current}${label}`);
+        rxBufferRef.current = '';
+        simInputLineRef.current = '';
+        setLiveLine('');
         if (byte === 0x1a && simVendorRef.current === 'huawei') {
           simPromptRef.current = 'user';
           simAwaitStepRef.current = 'none';
@@ -971,18 +1159,23 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     signalPromptReady();
   }, [signalPromptReady]);
 
+  const isPasswordPrompt = PASSWORD_PROMPT_REGEX.test(liveLine.trim());
+
   return {
     settings,
     setSettings,
     mode,
     portLabel,
     logs,
+    liveLine,
+    isPasswordPrompt,
     progress,
     isWebSerialSupported,
     connectSerial,
     connectSimulation,
     disconnect,
     sendRawLine,
+    sendRawInput,
     sendControlByte,
     pushConfigScript,
     respondToPrompt,

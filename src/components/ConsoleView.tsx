@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   Cable,
   Download,
+  Eye,
+  EyeOff,
+  Lock,
   Pause,
   Play,
   Send,
@@ -33,12 +36,15 @@ interface ConsoleViewProps {
     mode: ConnectionMode;
     portLabel: string;
     logs: ConsoleLogEntry[];
+    liveLine: string;
+    isPasswordPrompt: boolean;
     progress: PushProgress;
     isWebSerialSupported: boolean;
     connectSerial: () => Promise<boolean>;
     connectSimulation: () => void;
     disconnect: () => Promise<void>;
     sendRawLine: (line: string) => Promise<boolean>;
+    sendRawInput: (data: string) => Promise<void>;
     sendControlByte: (byte: number, label: string) => Promise<void>;
     pushConfigScript: (text: string) => Promise<void>;
     respondToPrompt: (answer: string) => Promise<void>;
@@ -80,8 +86,13 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
   const [history, setHistory] = useState<string[]>([]);
   const [histIdx, setHistIdx] = useState(-1);
   const [autoScroll, setAutoScroll] = useState(true);
-  const [showTimestamps, setShowTimestamps] = useState(true);
+  const [showTimestamps, setShowTimestamps] = useState(false);
+  const [termMode, setTermMode] = useState<'direct' | 'line'>('direct');
+  const [termFocused, setTermFocused] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const isConnected = serial.mode !== 'disconnected';
   const isPushing =
@@ -101,18 +112,117 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
     if (autoScroll) {
       logEndRef.current?.scrollIntoView({ behavior: 'auto' });
     }
-  }, [serial.logs, autoScroll]);
+  }, [serial.logs, serial.liveLine, autoScroll]);
+
+  useEffect(() => {
+    if (!serial.isPasswordPrompt) {
+      setShowPassword(false);
+    }
+  }, [serial.isPasswordPrompt]);
+
+  useEffect(() => {
+    if (isConnected && termMode === 'direct') {
+      termRef.current?.focus();
+    } else if (isConnected && termMode === 'line') {
+      inputRef.current?.focus();
+    }
+  }, [isConnected, termMode]);
 
   const handleSendCmd = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const cmd = commandInput;
     if (!isConnected) return;
+    const wasPassword = serial.isPasswordPrompt;
     await serial.sendRawLine(cmd);
-    if (cmd.trim()) {
+    if (cmd.trim() && !wasPassword) {
       setHistory((prev) => [cmd, ...prev.filter((x) => x !== cmd)].slice(0, 40));
     }
     setCommandInput('');
     setHistIdx(-1);
+  };
+
+  const handleTerminalKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!isConnected || termMode !== 'direct') return;
+
+    // Allow browser copy when user has highlighted text
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      const selected = window.getSelection()?.toString();
+      if (selected && selected.length > 0) return;
+      e.preventDefault();
+      void serial.sendRawInput('\x03');
+      return;
+    }
+
+    // Allow browser paste (handled by onPaste)
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;
+
+    // Common terminal control keys
+    if (e.ctrlKey && !e.metaKey && !e.altKey) {
+      const lower = e.key.toLowerCase();
+      if (lower === 'z') {
+        e.preventDefault();
+        void serial.sendRawInput('\x1a');
+        return;
+      }
+      if (lower === 'd') {
+        e.preventDefault();
+        void serial.sendRawInput('\x04');
+        return;
+      }
+      if (lower === 'l') {
+        e.preventDefault();
+        void serial.sendRawInput('\x0c');
+        return;
+      }
+      return;
+    }
+
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void serial.sendRawInput('\r');
+    } else if (e.key === 'Backspace') {
+      e.preventDefault();
+      void serial.sendRawInput('\x08');
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      void serial.sendRawInput('\t');
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b');
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b[A');
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b[B');
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b[C');
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b[D');
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b[H');
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b[F');
+    } else if (e.key === 'Delete') {
+      e.preventDefault();
+      void serial.sendRawInput('\x1b[3~');
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      void serial.sendRawInput(e.key);
+    }
+  };
+
+  const handleTerminalPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (!isConnected || termMode !== 'direct') return;
+    e.preventDefault();
+    const text = e.clipboardData.getData('text');
+    if (!text) return;
+    const normalized = text.replace(/\r\n/g, '\r').replace(/\n/g, '\r');
+    void serial.sendRawInput(normalized);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -573,7 +683,33 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
             <span className="text-slate-600">|</span>
             <span className="text-slate-400 tabular-nums">{serial.logs.length} lignes</span>
           </div>
-          <div className="flex items-center gap-3 text-xs text-slate-400">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+            <div className="inline-flex items-center rounded-md border border-slate-700 overflow-hidden text-[11px]">
+              <button
+                type="button"
+                onClick={() => setTermMode('direct')}
+                title="Tape directement dans le terminal comme dans PuTTY ou MobaXterm"
+                className={`px-2 py-0.5 transition-colors ${
+                  termMode === 'direct'
+                    ? 'bg-blue-600 text-white font-medium'
+                    : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Direct (PuTTY)
+              </button>
+              <button
+                type="button"
+                onClick={() => setTermMode('line')}
+                title="Saisir la commande complète dans la barre du bas avant d’envoyer"
+                className={`px-2 py-0.5 transition-colors ${
+                  termMode === 'line'
+                    ? 'bg-blue-600 text-white font-medium'
+                    : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Ligne
+              </button>
+            </div>
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -652,64 +788,125 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
           </div>
         )}
 
-        {/* Terminal Output */}
-        <div className="flex-1 overflow-y-auto p-4 font-mono text-xs leading-5 space-y-0.5">
-          {serial.logs.length === 0 ? (
+        {/* Terminal Output (Interactive PuTTY / MobaXterm Viewport) */}
+        <div
+          ref={termRef}
+          tabIndex={0}
+          onKeyDown={handleTerminalKeyDown}
+          onPaste={handleTerminalPaste}
+          onFocus={() => setTermFocused(true)}
+          onBlur={() => setTermFocused(false)}
+          onClick={() => {
+            if (isConnected && termMode === 'direct') {
+              const selected = window.getSelection()?.toString();
+              if (!selected) termRef.current?.focus();
+            }
+          }}
+          className={`flex-1 overflow-y-auto p-4 font-mono text-[13px] leading-[1.45] space-y-0.5 focus:outline-none ${
+            isConnected && termMode === 'direct' ? 'cursor-text' : ''
+          }`}
+        >
+          {serial.logs.length === 0 && !serial.liveLine ? (
             <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 px-6">
               <Cable className="w-8 h-8 mb-3 opacity-50" />
               <p className="text-sm font-sans font-medium text-slate-300">
-                Prêt pour la session console
+                {isConnected ? 'Session console ouverte' : 'Prêt pour la session console'}
               </p>
               <p className="text-xs font-sans text-slate-500 mt-1 max-w-md">
-                Branche ton câble console RJ45/USB, clique sur « Connecter le port série » ou lance le mode simulation pour tester l’envoi ligne par ligne.
+                {isConnected
+                  ? 'Clique ici et appuie sur Entrée pour réveiller le routeur (mode direct type PuTTY / MobaXterm).'
+                  : 'Branche ton câble console RJ45/USB, clique sur « Connecter le port série » ou lance le mode simulation pour tester l’envoi ligne par ligne.'}
               </p>
             </div>
           ) : (
-            serial.logs.map((entry) => {
-              const color =
-                entry.type === 'tx'
-                  ? 'text-sky-400'
-                  : entry.type === 'err'
-                  ? 'text-rose-400'
-                  : entry.type === 'warn'
-                  ? 'text-amber-300'
-                  : entry.type === 'ok'
-                  ? 'text-emerald-400'
-                  : entry.type === 'sys'
-                  ? 'text-slate-400 italic'
-                  : 'text-slate-100';
+            <>
+              {serial.logs.map((entry) => {
+                const color =
+                  entry.type === 'tx'
+                    ? 'text-sky-400'
+                    : entry.type === 'err'
+                    ? 'text-rose-400'
+                    : entry.type === 'warn'
+                    ? 'text-amber-300'
+                    : entry.type === 'ok'
+                    ? 'text-emerald-400'
+                    : entry.type === 'sys'
+                    ? 'text-slate-400 italic'
+                    : 'text-slate-100';
 
-              const prefix =
-                entry.type === 'tx' ? 'TX › ' : entry.type === 'rx' ? '' : `[${entry.type.toUpperCase()}] `;
+                const prefix =
+                  entry.type === 'tx' ? 'TX › ' : entry.type === 'rx' ? '' : `[${entry.type.toUpperCase()}] `;
 
-              return (
-                <div key={entry.id} className="flex gap-2.5 break-all">
+                return (
+                  <div key={entry.id} className="flex gap-2.5 break-all whitespace-pre-wrap">
+                    {showTimestamps && (
+                      <span className="text-slate-600 select-none shrink-0 tabular-nums text-xs leading-[1.6]">
+                        {entry.timestamp}
+                      </span>
+                    )}
+                    <span className={color}>
+                      {prefix}
+                      {entry.text}
+                    </span>
+                  </div>
+                );
+              })}
+
+              {/* Live unfinished line from router (Username:, Password:, Confirm password:, <Host>, key echo) */}
+              {isConnected && (
+                <div className="flex gap-2.5 break-all whitespace-pre-wrap min-h-[1.45em]">
                   {showTimestamps && (
-                    <span className="text-slate-600 select-none shrink-0 tabular-nums">
-                      {entry.timestamp}
+                    <span className="text-slate-700 select-none shrink-0 tabular-nums text-xs leading-[1.6]">
+                      --:--:--
                     </span>
                   )}
-                  <span className={color}>
-                    {prefix}
-                    {entry.text}
+                  <span className="text-slate-100">
+                    {serial.liveLine}
+                    {termMode === 'direct' && (
+                      <span
+                        aria-hidden="true"
+                        className={`inline-block align-text-bottom w-[0.55em] h-[1.15em] ml-[1px] ${
+                          termFocused
+                            ? 'bg-emerald-400'
+                            : 'border border-emerald-500/70 bg-transparent'
+                        }`}
+                      />
+                    )}
                   </span>
                 </div>
-              );
-            })
+              )}
+            </>
           )}
           <div ref={logEndRef} />
         </div>
 
-        {/* Manual Command Input */}
+        {/* Manual Command / Masked Password Input Bar */}
         <form
           onSubmit={handleSendCmd}
-          className="flex items-center gap-2 px-3 py-2.5 bg-[#0F1623] border-t border-slate-800"
+          className={`flex items-center gap-2 px-3 py-2.5 border-t transition-colors ${
+            serial.isPasswordPrompt
+              ? 'bg-amber-950/35 border-amber-700/60'
+              : 'bg-[#0F1623] border-slate-800'
+          }`}
         >
-          <span className="font-mono text-xs text-blue-400 select-none pl-1">
-            {vendor === 'huawei' ? '>' : '#'}
+          <span
+            className={`font-mono text-xs select-none pl-1 inline-flex items-center gap-1 shrink-0 ${
+              serial.isPasswordPrompt ? 'text-amber-300' : 'text-blue-400'
+            }`}
+          >
+            {serial.isPasswordPrompt ? (
+              <>
+                <Lock className="w-3.5 h-3.5" />
+                <span>Mot de passe :</span>
+              </>
+            ) : (
+              <span>{vendor === 'huawei' ? '>' : '#'}</span>
+            )}
           </span>
           <input
-            type="text"
+            ref={inputRef}
+            type={serial.isPasswordPrompt && !showPassword ? 'password' : 'text'}
+            autoComplete="off"
             value={commandInput}
             onChange={(e) => setCommandInput(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -717,12 +914,26 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
             placeholder={
               !isConnected
                 ? 'Connecte le câble console ou active la simulation...'
+                : serial.isPasswordPrompt
+                ? 'Saisis le mot de passe puis Entrée (masqué, jamais enregistré en clair)...'
                 : serial.progress.state === 'awaiting_confirm'
-                ? 'Tape y ou n (ou clique sur Oui / Non ci-dessus) pour reprendre le push...'
-                : 'Saisir une commande CLI manuelle (Entrée pour envoyer, ↑/↓ historique)...'
+                ? 'Tape y ou n (ou clique sur Oui / Non ci-dessus) pour reprendre...'
+                : termMode === 'direct'
+                ? 'Tape directement dans le terminal (PuTTY) ou colle une commande ici...'
+                : 'Saisir une commande CLI (Entrée pour envoyer, ↑/↓ historique)...'
             }
             className="flex-1 bg-transparent font-mono text-xs text-slate-100 placeholder-slate-500 focus:outline-none disabled:cursor-not-allowed"
           />
+          {serial.isPasswordPrompt && (
+            <button
+              type="button"
+              onClick={() => setShowPassword((v) => !v)}
+              title={showPassword ? 'Masquer' : 'Afficher temporairement'}
+              className="p-1.5 text-slate-400 hover:text-slate-100 rounded transition-colors"
+            >
+              {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            </button>
+          )}
           <button
             type="submit"
             disabled={!isConnected}
