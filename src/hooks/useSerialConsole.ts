@@ -118,10 +118,10 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
   const writerRef = useRef<WritableStreamDefaultWriter<Uint8Array> | null>(null);
   const keepReadingRef = useRef(false);
 
-  // Full line + raw partial line buffer (rendered LIVE like PuTTY / MobaXterm!)
+  // Full line + cursor column buffer (true VT100 overwrite so Huawei ---- More ---- \x1b[42D erases cleanly!)
   const rxBufferRef = useRef('');
+  const cursorColRef = useRef(0);
   const ansiTailRef = useRef('');
-  const pendingCrRef = useRef(false);
   const lastHandledPromptRef = useRef('');
 
   // Simulation state machine
@@ -237,7 +237,14 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
 
   const commitLine = useCallback(
     (rawLine: string) => {
-      const clean = rawLine.trimEnd();
+      let clean = rawLine.trimEnd();
+      // Safety net if a router leaves a leading ---- More ---- pager marker on the line
+      if (/^\s*-+\s*more\s*-+\s*$/i.test(clean)) {
+        lastHandledPromptRef.current = '';
+        return;
+      }
+      clean = clean.replace(/^\s*-+\s*more\s*-+\s{4,}/i, '');
+      lastHandledPromptRef.current = '';
       if (clean.length === 0) return;
       appendLog('rx', clean);
       for (const pat of CLI_ERROR_PATTERNS) {
@@ -250,10 +257,9 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     [appendLog]
   );
 
-  // Processes raw serial chunks with VT100/ANSI stripping, CR/LF/BS handling, and LIVE partial line rendering
+  // Processes raw serial chunks with real VT100 cursor positioning (CSI D/C/G/K, CR, LF, BS) so Huawei ---- More ---- erases cleanly
   const processIncomingText = useCallback(
     async (chunk: string) => {
-      // Combine with any incomplete escape sequence from the previous USB-serial packet
       let raw = ansiTailRef.current + chunk;
       ansiTailRef.current = '';
       const incMatch = raw.match(ANSI_INCOMPLETE_RE);
@@ -261,43 +267,97 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         ansiTailRef.current = incMatch[0];
         raw = raw.slice(0, incMatch.index);
       }
-      const cleaned = raw.replace(ANSI_COMPLETE_RE, '');
 
-      for (let i = 0; i < cleaned.length; i += 1) {
-        const ch = cleaned[i];
-        const code = ch.charCodeAt(0);
+      const writeChar = (ch: string) => {
+        const line = rxBufferRef.current;
+        const col = cursorColRef.current;
+        if (col < line.length) {
+          rxBufferRef.current = line.slice(0, col) + ch + line.slice(col + 1);
+        } else if (col > line.length) {
+          rxBufferRef.current = line + ' '.repeat(col - line.length) + ch;
+        } else {
+          rxBufferRef.current = line + ch;
+        }
+        cursorColRef.current = col + 1;
+      };
 
-        if (pendingCrRef.current) {
-          if (ch === '\n') {
+      // Walk chunk while interpreting ANSI/VT100 cursor/erase sequences
+      ANSI_COMPLETE_RE.lastIndex = 0;
+      let cursor = 0;
+      const processPlainText = (segment: string) => {
+        for (let i = 0; i < segment.length; i += 1) {
+          const ch = segment[i];
+          const code = ch.charCodeAt(0);
+          if (ch === '\r') {
+            cursorColRef.current = 0;
+          } else if (ch === '\n') {
             commitLine(rxBufferRef.current);
             rxBufferRef.current = '';
-            pendingCrRef.current = false;
-            continue;
+            cursorColRef.current = 0;
+          } else if (ch === '\x08') {
+            cursorColRef.current = Math.max(0, cursorColRef.current - 1);
+          } else if (ch === '\x7f') {
+            if (cursorColRef.current > 0) {
+              const col = cursorColRef.current;
+              rxBufferRef.current =
+                rxBufferRef.current.slice(0, col - 1) + rxBufferRef.current.slice(col);
+              cursorColRef.current = col - 1;
+            }
+          } else if (code === 0x07) {
+            // BEL: ignore
+          } else if (ch === '\t') {
+            const spaces = 4 - (cursorColRef.current % 4);
+            for (let s = 0; s < spaces; s += 1) writeChar(' ');
+          } else if (code >= 0x20) {
+            writeChar(ch);
           }
-          if (ch === '\r') {
-            continue;
-          }
-          // Standalone \r followed by new text: overwrite line (e.g. clearing ---- More ----)
-          rxBufferRef.current = '';
-          pendingCrRef.current = false;
         }
+      };
 
-        if (ch === '\r') {
-          pendingCrRef.current = true;
-        } else if (ch === '\n') {
-          commitLine(rxBufferRef.current);
-          rxBufferRef.current = '';
-        } else if (ch === '\x08' || ch === '\x7f') {
-          rxBufferRef.current = rxBufferRef.current.slice(0, -1);
-        } else if (code === 0x07) {
-          // BEL: ignore
-        } else if (ch === '\t' || code >= 0x20) {
-          rxBufferRef.current += ch;
+      let match: RegExpExecArray | null;
+      while ((match = ANSI_COMPLETE_RE.exec(raw)) !== null) {
+        if (match.index > cursor) {
+          processPlainText(raw.slice(cursor, match.index));
         }
+        const seq = match[0];
+        if (seq.startsWith('\x1b[')) {
+          const final = seq[seq.length - 1];
+          const param = seq.slice(2, -1);
+          const n = parseInt(param, 10);
+          const count = Number.isFinite(n) && n > 0 ? n : 1;
+
+          if (final === 'D') {
+            // Cursor Backward (Huawei sends \x1b[42D to erase ---- More ----!)
+            cursorColRef.current = Math.max(0, cursorColRef.current - count);
+          } else if (final === 'C') {
+            // Cursor Forward
+            cursorColRef.current += count;
+          } else if (final === 'G') {
+            // Cursor Horizontal Absolute (1-based)
+            cursorColRef.current = Math.max(0, count - 1);
+          } else if (final === 'K') {
+            // Erase in Line
+            const mode = param === '' ? 0 : parseInt(param, 10);
+            if (mode === 2) {
+              rxBufferRef.current = '';
+              cursorColRef.current = 0;
+            } else if (mode === 1) {
+              const col = cursorColRef.current;
+              rxBufferRef.current = ' '.repeat(Math.min(col, rxBufferRef.current.length)) + rxBufferRef.current.slice(col);
+            } else {
+              rxBufferRef.current = rxBufferRef.current.slice(0, cursorColRef.current);
+            }
+          }
+        }
+        cursor = match.index + seq.length;
+      }
+      if (cursor < raw.length) {
+        processPlainText(raw.slice(cursor));
       }
 
-      // Immediately update liveLine so Username:, Password:, Confirm password:, <Host>, and key echoes appear instantly!
-      setLiveLine(rxBufferRef.current);
+      // Immediately update liveLine (trim only trailing spaces so live prompts keep trailing space like " # ")
+      const displayLine = rxBufferRef.current.replace(/\s{6,}$/, '');
+      setLiveLine(displayLine);
 
       const trimmedTail = rxBufferRef.current.trim();
       if (!trimmedTail) return;
@@ -309,6 +369,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
           if (pushActiveRef.current) {
             appendLog('rx', trimmedTail);
             rxBufferRef.current = '';
+            cursorColRef.current = 0;
             setLiveLine('');
             appendLog('sys', 'Pagination détectée → envoi automatique Espace.');
           }
@@ -327,6 +388,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         lastHandledPromptRef.current = trimmedTail;
         appendLog('rx', trimmedTail);
         rxBufferRef.current = '';
+        cursorColRef.current = 0;
         setLiveLine('');
         appendLog('ok', 'Invite de fichier / Entrée détectée → envoi automatique [Entrée].');
         if (modeRef.current === 'simulation') {
@@ -355,6 +417,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
           lastHandledPromptRef.current = trimmedTail;
           appendLog('rx', trimmedTail);
           rxBufferRef.current = '';
+          cursorColRef.current = 0;
           setLiveLine('');
 
           let reply: string | null = null;
@@ -426,6 +489,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         if (pushActiveRef.current) {
           appendLog('rx', trimmedTail);
           rxBufferRef.current = '';
+          cursorColRef.current = 0;
           setLiveLine('');
           signalPromptReady();
         } else {
@@ -446,8 +510,8 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     pushActiveRef.current = false;
     keepReadingRef.current = false;
     rxBufferRef.current = '';
+    cursorColRef.current = 0;
     ansiTailRef.current = '';
-    pendingCrRef.current = false;
     simInputLineRef.current = '';
     setLiveLine('');
     lastHandledPromptRef.current = '';
@@ -571,8 +635,8 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
       setPortLabel(label);
       setMode('serial');
       rxBufferRef.current = '';
+      cursorColRef.current = 0;
       ansiTailRef.current = '';
-      pendingCrRef.current = false;
       setLiveLine('');
       lastHandledPromptRef.current = '';
       appendLog('ok', `Connecté au câble console : ${label}`);
@@ -607,8 +671,8 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     simAwaitStepRef.current = 'none';
     simInputLineRef.current = '';
     rxBufferRef.current = '';
+    cursorColRef.current = 0;
     ansiTailRef.current = '';
-    pendingCrRef.current = false;
     setLiveLine('');
     lastHandledPromptRef.current = '';
     setMode('simulation');
@@ -790,6 +854,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
       if (!pushActiveRef.current && currentLive.trim().length > 0) {
         appendLog('rx', currentLive);
         rxBufferRef.current = '';
+        cursorColRef.current = 0;
         setLiveLine('');
         if (progress.state === 'awaiting_confirm') {
           setProgress((p) => ({ ...p, state: 'idle', pendingPrompt: null }));
@@ -857,12 +922,14 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
           if (ch === '\x03') {
             appendLog('rx', `${rxBufferRef.current}^C`);
             rxBufferRef.current = '';
+            cursorColRef.current = 0;
             simInputLineRef.current = '';
             setLiveLine('');
             await processIncomingText(getSimPrompt());
           } else if (ch === '\x1a') {
             appendLog('rx', `${rxBufferRef.current}^Z`);
             rxBufferRef.current = '';
+            cursorColRef.current = 0;
             simInputLineRef.current = '';
             setLiveLine('');
             if (simVendorRef.current === 'huawei') {
@@ -875,6 +942,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
             simInputLineRef.current = '';
             appendLog('rx', rxBufferRef.current);
             rxBufferRef.current = '';
+            cursorColRef.current = 0;
             setLiveLine('');
             setProgress((p) =>
               p.state === 'awaiting_confirm' ? { ...p, state: 'idle', pendingPrompt: null } : p
@@ -888,6 +956,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
               simInputLineRef.current = simInputLineRef.current.slice(0, -1);
               if (!isPwd) {
                 rxBufferRef.current = rxBufferRef.current.slice(0, -1);
+                cursorColRef.current = rxBufferRef.current.length;
                 setLiveLine(rxBufferRef.current);
               }
             }
@@ -895,6 +964,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
             simInputLineRef.current += ch;
             if (!isPwd) {
               rxBufferRef.current += ch;
+              cursorColRef.current = rxBufferRef.current.length;
               setLiveLine(rxBufferRef.current);
             }
           }
@@ -941,6 +1011,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
       if (modeRef.current === 'simulation') {
         appendLog('rx', `${rxBufferRef.current}${label}`);
         rxBufferRef.current = '';
+        cursorColRef.current = 0;
         simInputLineRef.current = '';
         setLiveLine('');
         if (byte === 0x1a && simVendorRef.current === 'huawei') {
