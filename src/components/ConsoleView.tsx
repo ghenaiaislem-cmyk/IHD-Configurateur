@@ -750,41 +750,53 @@ export const ConsoleView: React.FC<ConsoleViewProps> = ({
           </div>
         </div>
 
-        {/* Interactive [Y/N] Confirmation Banner */}
+        {/* Interactive [Y/N] or Password Confirmation Banner */}
         {serial.progress.state === 'awaiting_confirm' && serial.progress.pendingPrompt && (
           <div className="px-4 py-3 bg-amber-950/70 border-b border-amber-700/70 flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                Le routeur attend une confirmation avant de continuer
+                {serial.isPasswordPrompt ? (
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                {serial.isPasswordPrompt
+                  ? 'Le routeur demande un mot de passe avant de continuer'
+                  : 'Le routeur attend une confirmation avant de continuer'}
               </div>
               <div className="text-[11px] font-mono text-amber-100/90 mt-0.5 truncate">
                 {serial.progress.pendingPrompt}
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => serial.respondToPrompt('y')}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md whitespace-nowrap"
-              >
-                Oui (Y)
-              </button>
-              <button
-                type="button"
-                onClick={() => serial.respondToPrompt('n')}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-md whitespace-nowrap"
-              >
-                Non (N)
-              </button>
-              <button
-                type="button"
-                onClick={() => serial.respondToPrompt('')}
-                className="px-3 py-1.5 text-xs font-medium text-slate-100 bg-slate-700 hover:bg-slate-600 rounded-md whitespace-nowrap"
-              >
-                Entrée
-              </button>
-            </div>
+            {serial.isPasswordPrompt ? (
+              <div className="text-[11px] text-amber-200/90 shrink-0">
+                Saisis le mot de passe dans la barre masquée en bas puis Entrée
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => serial.respondToPrompt('y')}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md whitespace-nowrap"
+                >
+                  Oui (Y)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => serial.respondToPrompt('n')}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-md whitespace-nowrap"
+                >
+                  Non (N)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => serial.respondToPrompt('')}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-100 bg-slate-700 hover:bg-slate-600 rounded-md whitespace-nowrap"
+                >
+                  Entrée
+                </button>
+              </div>
+            )}
           </div>
         )}
 

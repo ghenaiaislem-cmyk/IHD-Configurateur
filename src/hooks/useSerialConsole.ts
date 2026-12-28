@@ -44,8 +44,9 @@ const CLI_ERROR_PATTERNS = [
 ];
 
 // Interactive prompts that DO NOT end with \n (critical for Huawei VRP!)
+// Require closing ] or ) so split USB-serial packets like "[Y/N" wait for "]:" before firing!
 const CONFIRM_YN_REGEX =
-  /(\[Y\/N\]|\(y\/n\)|\[y\/n\]|continue\?\s*\[?y\/n\]?|are you sure[^:\r\n]*\??\s*\[?y\/n\]?)\s*:?\s*$/i;
+  /(?:\[Y\/N\]|\(y\/n\)|\[y\/n\]|confirm\?\s*\[y\/n\]|continue\?\s*\[y\/n\])\s*:?\s*$/i;
 
 const FILENAME_ENTER_REGEX =
   /(please input the file name[^:\r\n]*:|press enter to continue|press any key to continue)/i;
@@ -123,6 +124,9 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
   const cursorColRef = useRef(0);
   const ansiTailRef = useRef('');
   const lastHandledPromptRef = useRef('');
+  const lastSeenPromptRef = useRef('');
+  const awaitingPasswordRef = useRef(false);
+  const pushPwdInputRef = useRef('');
 
   // Simulation state machine
   const simPromptRef = useRef<'user' | 'sys' | 'sub'>('user');
@@ -478,6 +482,35 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         return;
       }
 
+      // 3b. Interactive password prompt DURING push (e.g. Huawei "Please enter old password:")
+      if (pushActiveRef.current && PASSWORD_PROMPT_REGEX.test(trimmedTail)) {
+        if (lastHandledPromptRef.current === trimmedTail) return;
+        lastHandledPromptRef.current = trimmedTail;
+        appendLog('rx', trimmedTail);
+        rxBufferRef.current = '';
+        cursorColRef.current = 0;
+        setLiveLine('');
+
+        awaitingPasswordRef.current = true;
+        pushPwdInputRef.current = '';
+        const pwd = await waitForConfirmChoice(trimmedTail);
+        awaitingPasswordRef.current = false;
+        pushPwdInputRef.current = '';
+        lastHandledPromptRef.current = '';
+        armPromptTimer();
+
+        appendLog('tx', pwd.length > 0 ? '••••••••' : '↵ (Enter)');
+        if (modeRef.current === 'simulation') {
+          setTimeout(() => {
+            if (modeRef.current !== 'simulation' || (pushActiveRef.current && pushCancelRef.current)) return;
+            void processIncomingText(getSimPrompt());
+          }, 60);
+        } else {
+          await writeRawBytes(`${pwd}\r`);
+        }
+        return;
+      }
+
       // 4. Normal CLI Prompt ready (Huawei <H> / [H] or FortiGate H #)
       const isPrompt =
         simVendorRef.current === 'huawei'
@@ -486,6 +519,7 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
 
       if (isPrompt) {
         lastHandledPromptRef.current = '';
+        lastSeenPromptRef.current = trimmedTail;
         if (pushActiveRef.current) {
           appendLog('rx', trimmedTail);
           rxBufferRef.current = '';
@@ -897,8 +931,29 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     async (data: string) => {
       if (modeRef.current === 'disconnected') return;
 
-      // If pushing and waiting for [Y/N], intercept y/n/Enter cleanly
+      // If pushing and waiting for [Y/N] OR password (e.g. "Please enter old password:")
       if (pushActiveRef.current && userConfirmResolverRef.current) {
+        if (awaitingPasswordRef.current) {
+          for (let i = 0; i < data.length; i += 1) {
+            const ch = data[i];
+            if (ch === '\r' || ch === '\n') {
+              const pwd = pushPwdInputRef.current;
+              pushPwdInputRef.current = '';
+              const resolve = userConfirmResolverRef.current;
+              userConfirmResolverRef.current = null;
+              pushPausedRef.current = false;
+              setProgress((p) => ({ ...p, state: 'running', pendingPrompt: null }));
+              resolve(pwd);
+              return;
+            }
+            if (ch === '\x08' || ch === '\x7f') {
+              pushPwdInputRef.current = pushPwdInputRef.current.slice(0, -1);
+            } else if (ch.charCodeAt(0) >= 0x20) {
+              pushPwdInputRef.current += ch;
+            }
+          }
+          return;
+        }
         if (data === '\r' || data === '\n') {
           const resolve = userConfirmResolverRef.current;
           userConfirmResolverRef.current = null;
@@ -1072,6 +1127,19 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         });
 
       const queue: string[] = [];
+      if (vendor === 'huawei') {
+        const activePrompt = rxBufferRef.current.trim() || lastSeenPromptRef.current;
+        const inSysOrSubView = /^\[.+\]$/.test(activePrompt);
+        const firstRaw = rawLines[0]?.trim().toLowerCase() ?? '';
+        const needsUserViewFirst =
+          settingsRef.current.sendPreCommands ||
+          firstRaw === 'system-view' ||
+          firstRaw.startsWith('clock timezone');
+        // Ensure we start in User View (<Host>) so screen-length, clock timezone, and system-view all succeed!
+        if (inSysOrSubView && needsUserViewFirst) {
+          queue.push('return');
+        }
+      }
       if (settingsRef.current.sendPreCommands && vendor === 'huawei') {
         queue.push('screen-length 0 temporary');
       }
@@ -1151,13 +1219,17 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
         }));
 
         if (settingsRef.current.waitForPrompt) {
-          const waitPromise = waitForPromptReady(settingsRef.current.promptTimeoutMs || 6000);
+          const isSaveCmd = cmd.trim().toLowerCase() === 'save';
+          const cmdTimeout = isSaveCmd
+            ? Math.max(settingsRef.current.promptTimeoutMs || 6000, 30000)
+            : settingsRef.current.promptTimeoutMs || 6000;
+          const waitPromise = waitForPromptReady(cmdTimeout);
           await sendRawLine(cmd, true);
           const gotPrompt = await waitPromise;
           if (!gotPrompt && modeRef.current === 'serial') {
             appendLog(
               'warn',
-              `Timeout prompt (${settingsRef.current.promptTimeoutMs} ms) après "${cmd}" — passage à la ligne suivante.`
+              `Timeout prompt (${cmdTimeout} ms) après "${cmd}" — passage à la ligne suivante.`
             );
           }
           if (settingsRef.current.lineDelayMs > 0) {
@@ -1223,6 +1295,8 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
   const stopPush = useCallback(() => {
     pushCancelRef.current = true;
     pushPausedRef.current = false;
+    awaitingPasswordRef.current = false;
+    pushPwdInputRef.current = '';
     if (userConfirmResolverRef.current) {
       userConfirmResolverRef.current('n');
       userConfirmResolverRef.current = null;
@@ -1230,7 +1304,11 @@ export function useSerialConsole(vendor: Vendor, hostname: string) {
     signalPromptReady();
   }, [signalPromptReady]);
 
-  const isPasswordPrompt = PASSWORD_PROMPT_REGEX.test(liveLine.trim());
+  const isPasswordPrompt =
+    PASSWORD_PROMPT_REGEX.test(liveLine.trim()) ||
+    (progress.state === 'awaiting_confirm' &&
+      Boolean(progress.pendingPrompt) &&
+      PASSWORD_PROMPT_REGEX.test(progress.pendingPrompt || ''));
 
   return {
     settings,

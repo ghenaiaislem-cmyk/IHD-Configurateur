@@ -99,12 +99,9 @@ export function generateHuaweiConfig(config: RouterConfig): GeneratedConfig {
     `# Site : ${config.siteName} (${config.siteCode})`,
     `# Modele : ${config.model.toUpperCase()}`,
     `#`,
-    `system-view`,
-    `#`,
-    ` sysname ${hostname}`,
-    `#`,
   ];
 
+  // clock timezone MUST run in User View (<Host>) on Huawei AR VRP
   if (config.system.timezoneOffset) {
     const sign = config.system.timezoneOffset.startsWith('-') ? 'minus' : 'add';
     const cleanOffset = config.system.timezoneOffset.replace(/[+-]/g, '');
@@ -113,6 +110,11 @@ export function generateHuaweiConfig(config: RouterConfig): GeneratedConfig {
   } else {
     sysLines.push(`clock timezone Algiers add 01:00:00`);
   }
+
+  sysLines.push(`system-view`);
+  sysLines.push(`#`);
+  sysLines.push(`sysname ${hostname}`);
+  sysLines.push(`#`);
 
   if (config.system.domainName) {
     sysLines.push(`dns domain ${config.system.domainName}`);
@@ -602,6 +604,7 @@ export function generateHuaweiConfig(config: RouterConfig): GeneratedConfig {
       `  wmm-profile id 0`,
       `quit`,
       `interface Wlan-Radio0/0/0`,
+      ` undo service-set id 0`,
       ` radio-profile id 0`,
       ` service-set id 0 wlan 2`,
       `quit`,
